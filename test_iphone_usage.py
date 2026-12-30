@@ -1,4 +1,6 @@
 """Offline tests: a fake ~/Library/Biome built in a temp dir, never the real one."""
+from __future__ import annotations
+
 import importlib
 import json
 import sqlite3
@@ -91,9 +93,208 @@ def test_corrupt_sync_db_falls_back(mod, tmp_path, capsys):
     assert mod.main(["devices"]) == 0
 
 
+def test_sync_db_symlink_loop(mod, tmp_path):
+    db = tmp_path / "sync/sync.db"
+    db.unlink()
+    db.symlink_to(db.name)
+    assert mod.peers() == {}
+
+
 def test_permission_denied_points_to_full_disk_access(mod, monkeypatch):
     def deny(self):
         raise PermissionError("denied")
     monkeypatch.setattr(mod.Path, "iterdir", deny)
     with pytest.raises(SystemExit, match="Full Disk Access"):
         mod.main(["devices"])
+
+
+def test_overlapping_sessions_and_duration_limit(mod):
+    a, b, c = "com.example.a", "com.example.b", "com.example.c"
+    stats = mod.summarize([
+        (T0, True, a), (T0 + 59, True, b), (T0 + 60, False, a),
+        (T0 + 90, True, c), (T0 + 179, False, b),
+        (T0 + 90 + mod.MAX_SESSION_S, False, c),
+    ])
+    assert stats[a]["minutes"] == 1.0
+    assert stats[b]["minutes"] == 0.0  # ended 89 seconds after displacement
+    assert stats[c]["minutes"] == 0.0
+
+
+def test_switch_overlap_and_late_orphan_end(mod):
+    starts = [(T0, True, "A"), (T0 + 60, True, "B")]
+    stats = mod.summarize(starts + [(T0 + 60.5, False, "A"), (T0 + 1860, False, "B")])
+    assert stats["A"]["minutes"] == 1.0
+    assert stats["B"]["minutes"] == 30.0
+
+    stats = mod.summarize(starts + [(T0 + 3600, False, "B"), (T0 + 3660, False, "A")])
+    assert stats["A"]["minutes"] == 0.0
+    assert stats["B"]["minutes"] == 59.0
+
+
+def test_false_header_overlapping_valid_event(mod):
+    # The first timestamp byte doubles as the fake header's bundle field tag.
+    t = struct.unpack("<d", b"\x32" + struct.pack("<d", T0)[1:])[0]
+    valid = event(t, True, "com.example.app")[4:]
+    h = b"\x10\x01\x18\x01\x21abc"
+    assert mod.EVENT.match(h + valid)
+    assert mod.parse_events(h + valid) == [(t, True, "com.example.app")]
+
+
+def test_bundle_id_requires_complete_ascii_segments(mod):
+    invalid = ["com.a\x00", "com.a\n", "com.\rb", "com.a\x1b[31m", "com.a b", "..",
+               ".app", "app.", "com..app", "com.-app", "com.é", "app"]
+    blob = b"".join(event(T0, True, bid) for bid in invalid)
+    blob += event(T0, True, "com.bad").replace(b"bad", b"b\xffd")
+    valid = "A1.2_test.X-y"
+    blob += event(T0, True, valid)
+    blob += event(T0, True, "com.truncated").split(b"ated")[0]
+    assert mod.parse_events(blob) == [(T0, True, valid)]
+
+
+def test_only_devices_with_user_events_participate_in_resolution(mod, capsys):
+    root = mod.BIOME / mod.STREAM
+    junk, system = root / "AAAA2222", root / "AAAA3333"
+    junk.mkdir()
+    system.mkdir()
+    (junk / ".DS_Store").write_bytes(b"metadata")
+    segment = system / "1"
+    segment.write_bytes(event(T0, True, "com.apple.springboard"))
+    assert mod.main(["devices"]) == 0
+    output = capsys.readouterr().out
+    assert "AAAA1111" in output and junk.name not in output and system.name not in output
+    assert list(mod.device_dirs().values()) == [mod.resolve("aaaa")]
+    assert mod.main(["report", "AAAA"]) == 0
+    segment.write_bytes(event(T0, True, "com.example.app"))
+    with pytest.raises(SystemExit, match="ambiguous"):
+        mod.resolve("AAAA")
+
+
+@pytest.mark.parametrize("prefix", ["", " \t "])
+def test_empty_prefix(mod, prefix):
+    with pytest.raises(SystemExit, match="empty"):
+        mod.resolve(prefix)
+
+
+def test_segment_rotation_and_permission_errors(mod, monkeypatch):
+    dev = mod.resolve("AAAA")
+    segment = dev / "rotated"
+    segment.touch()
+    original = Path.stat
+    error = OSError
+
+    def stat(path, *args, **kwargs):
+        if path == segment:
+            raise error("segment unavailable")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert mod.device_dirs() == {dev.name: dev}
+    assert mod.resolve("aaaa") == dev
+    error = PermissionError
+    with pytest.raises(SystemExit, match="Full Disk Access"):
+        mod.main(["report", "aaaa"])
+
+
+@pytest.mark.parametrize("method", ["stat", "iterdir"])
+def test_device_disappears_or_denies_access(mod, monkeypatch, method):
+    dev = mod.resolve("AAAA")
+    original = getattr(Path, method)
+    error = FileNotFoundError
+
+    def unavailable(path, *args, **kwargs):
+        if path == dev:
+            raise error("device unavailable")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, unavailable)
+    assert mod.device_dirs() == {}
+    error = PermissionError
+    with pytest.raises(SystemExit, match="Full Disk Access"):
+        mod.main(["devices"])
+
+
+def test_stream_is_not_a_directory(mod, monkeypatch):
+    monkeypatch.setattr(mod, "STREAM", "sync/sync.db")
+    assert mod.device_dirs() == {}
+    assert mod.main(["devices"]) == 1
+
+
+@pytest.mark.parametrize("option,value", [("--days", "0"), ("--days", "-5"), ("--top", "0"), ("--top", "-1")])
+def test_nonpositive_options(mod, capsys, option, value):
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["report", "AAAA", option, value])
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert option in output.err and "positive integer" in output.err
+
+
+@pytest.mark.parametrize("data", [123, None, True, "com.example.a"])
+def test_installed_rejects_scalars(mod, tmp_path, data):
+    path = tmp_path / "apps.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["unused", "AAAA", "--installed", str(path)])
+    assert exc.value.code == f"--installed {path}: not a readable JSON list/object of bundle ids"
+
+
+def test_sync_db_uri_special_characters(mod, tmp_path, monkeypatch, capsys):
+    root = tmp_path / "Biome#?%20"
+    root.mkdir()
+    for name in ("streams", "sync"):
+        (tmp_path / name).rename(root / name)
+    monkeypatch.setenv("BIOME_ROOT", str(root))
+    importlib.reload(mod)
+    assert mod.main(["devices"]) == 0
+    assert "24B119" in capsys.readouterr().out
+
+
+def test_json_missing_parent(mod, tmp_path):
+    path = tmp_path / "missing" / "report.json"
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["report", "AAAA", "--json", str(path)])
+    assert str(exc.value.code).startswith(f"--json {path}: cannot write output (")
+    assert not path.exists()
+
+
+def test_json_preserves_symlink(mod, tmp_path):
+    target = tmp_path / "output" / "report.json"
+    target.parent.mkdir()
+    target.write_text("{}")
+    link = tmp_path / "out.json"
+    link.symlink_to(target.relative_to(tmp_path))
+    assert mod.main(["report", "AAAA", "--json", str(link)]) == 0
+    assert link.is_symlink()
+    assert json.loads(target.read_text())["com.example.chat"]["minutes"] == 15.0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_atomic_json_replacement(mod, tmp_path, monkeypatch, fail):
+    directory = tmp_path / "output"
+    directory.mkdir()
+    path = directory / "report.json"
+    path.write_bytes(b"original")
+    data = {"app": "café"}
+    expected = (json.dumps(data, ensure_ascii=False, indent=1) + "\n").encode()
+    replace = mod.os.replace
+    calls = []
+
+    def check_replace(src, dst):
+        assert Path(src).parent == directory
+        assert Path(src).read_bytes() == expected
+        assert Path(dst) == path and path.read_bytes() == b"original"
+        calls.append(src)
+        if fail:
+            raise PermissionError("denied")
+        replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", check_replace)
+    if fail:
+        with pytest.raises(SystemExit, match="cannot write output"):
+            mod.emit(data, str(path))
+        assert path.read_bytes() == b"original"
+    else:
+        mod.emit(data, str(path))
+        assert path.read_bytes() == expected
+    assert len(calls) == 1
+    assert list(directory.iterdir()) == [path]
